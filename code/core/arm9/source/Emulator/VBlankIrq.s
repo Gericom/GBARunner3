@@ -44,12 +44,19 @@ emu_vblankIrqSkipSaveCheckInstruction:
     mcr p15, 0, r13, c7, c6, 1 // invalidate range
     ldrb lr, [r13]
     cmp lr, #3 // GBA_SAVE_STATE_WRITE
-    bne emu_vblankIrqReturn
+    beq writePendingFiles
+    ldr r13,= gRomGpioRtcStateDirty
+    ldrb lr, [r13]
+    cmp lr, #0
+    beq emu_vblankIrqReturn
 
-    ldr sp,= dtcmIrqStackEnd
-    push {r0-r3,r12}
-    bl sav_writeSaveToFile
-    pop {r0-r3,r12}
+writePendingFiles:
+    // Flash eviction can reach FatFs here. Bus handlers release this stack
+    // before reenabling IRQs and VBlank itself runs with IRQs masked.
+    ldr sp,= flashBusStackEnd
+    push {r0-r4,r12}
+    bl sav_writePendingFiles
+    pop {r0-r4,r12}
     b emu_vblankIrqReturn
 #endif
 

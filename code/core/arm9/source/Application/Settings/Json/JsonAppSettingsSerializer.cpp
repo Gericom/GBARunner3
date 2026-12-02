@@ -5,8 +5,11 @@
 #include "ArduinoJson.h"
 #include "../AppSettings.h"
 #include "JsonAppSettingsSerializer.h"
+#include "HexAddress.h"
 
 #pragma GCC optimize("Os")
+
+#define JSON_SETTINGS_EWRAM [[gnu::section(".ewram"), gnu::noinline]]
 
 #define KEY_DISPLAY_SETTINGS                        "displaySettings"
 #define KEY_DISPLAY_SETTINGS_GBA_SCREEN             "gbaScreen"
@@ -57,7 +60,7 @@
 #define ENUM_STRING_GBA_SAVE_TYPE_AUTO              "auto"
 #define ENUM_STRING_GBA_SAVE_TYPE_NONE              "none"
 
-static bool tryParseGbaScreen(const char* gbaScreenString, GbaScreen& gbaScreen)
+JSON_SETTINGS_EWRAM static bool tryParseGbaScreen(const char* gbaScreenString, GbaScreen& gbaScreen)
 {
     if (!gbaScreenString)
         return false;
@@ -72,7 +75,7 @@ static bool tryParseGbaScreen(const char* gbaScreenString, GbaScreen& gbaScreen)
     return true;
 }
 
-static bool tryParseGbaColorCorrection(const char* gbaColorCorrectionString, GbaColorCorrection& gbaColorCorrection)
+JSON_SETTINGS_EWRAM static bool tryParseGbaColorCorrection(const char* gbaColorCorrectionString, GbaColorCorrection& gbaColorCorrection)
 {
     if (!gbaColorCorrectionString)
         return false;
@@ -107,7 +110,7 @@ static bool tryParseGbaColorCorrection(const char* gbaColorCorrectionString, Gba
     return true;
 }
 
-static bool tryParseGbaBorderImage(const char* gbaBorderImageString, GbaBorderImage& gbaBorderImage)
+JSON_SETTINGS_EWRAM static bool tryParseGbaBorderImage(const char* gbaBorderImageString, GbaBorderImage& gbaBorderImage)
 {
     if (!gbaBorderImageString)
         return false;
@@ -124,7 +127,7 @@ static bool tryParseGbaBorderImage(const char* gbaBorderImageString, GbaBorderIm
     return true;
 }
 
-static bool tryParseGbaSaveType(const char* gbaSaveTypeString, GbaSaveType& gbaSaveType)
+JSON_SETTINGS_EWRAM static bool tryParseGbaSaveType(const char* gbaSaveTypeString, GbaSaveType& gbaSaveType)
 {
     if (!gbaSaveTypeString)
         return false;
@@ -139,12 +142,12 @@ static bool tryParseGbaSaveType(const char* gbaSaveTypeString, GbaSaveType& gbaS
     return true;
 }
 
-static void readBoolSetting(const JsonVariantConst& jsonValue, bool16& setting)
+JSON_SETTINGS_EWRAM static void readBoolSetting(const JsonVariantConst& jsonValue, bool16& setting)
 {
     setting = jsonValue | static_cast<bool>(setting);
 }
 
-static void readDisplaySettings(const JsonObjectConst& json, DisplaySettings& displaySettings)
+JSON_SETTINGS_EWRAM static void readDisplaySettings(const JsonObjectConst& json, DisplaySettings& displaySettings)
 {
     if (json.isNull())
         return;
@@ -174,78 +177,60 @@ static void readDisplaySettings(const JsonObjectConst& json, DisplaySettings& di
     tryParseGbaBorderImage(json[KEY_DISPLAY_SETTINGS_BORDER_IMAGE], displaySettings.borderImage);
 }
 
-static u32 parseHexString(const char* hexString)
+// Validate before allocating or modifying either the pointer or its count.
+// A rejected property preserves its previous/default value; other settings apply.
+JSON_SETTINGS_EWRAM static bool tryParsePatchAddresses(const JsonVariantConst& value,
+    std::unique_ptr<u32[]>& addresses, u32& count, const char* key)
 {
-    if (hexString == nullptr || hexString[0] == 0)
+    if (!value.is<JsonArrayConst>())
     {
-        return 0;
-    }
-
-    if (hexString[0] == '0' && hexString[1] == 'x')
-    {
-        hexString += 2;
-    }
-
-    u32 value = 0;
-    char c;
-    while ((c = *hexString++) != 0)
-    {
-        // https://stackoverflow.com/a/57112610
-        c = ((c & 0xF) + (c >> 6)) | ((c >> 3) & 8);
-        value = (value << 4) | (c & 0xF);
-    }
-
-    return value;
-}
-
-static bool tryParseJitPatchAddresses(const JsonArrayConst& jitPatchAddresses, RunSettings& runSettings)
-{
-    if (jitPatchAddresses.isNull())
+        gLogger->Log(LogLevel::Debug, "Invalid patch address array: %s\n", key);
         return false;
-
-    runSettings.jitPatchAddresses = std::make_unique<u32[]>(jitPatchAddresses.size());
-    int i = 0;
-    for (const char* addressString : jitPatchAddresses)
-    {
-        runSettings.jitPatchAddresses[i++] = parseHexString(addressString);
     }
-
-    runSettings.jitPatchAddressCount = i;
+    const auto array = value.as<JsonArrayConst>();
+    for (JsonVariantConst element : array)
+    {
+        u32 parsed;
+        const auto text = element.as<JsonString>();
+        if (!element.is<const char*>() || !tryParseHexString(text.c_str(), text.size(), parsed))
+        {
+            gLogger->Log(LogLevel::Debug, "Invalid patch address in %s; array preserved\n", key);
+            return false;
+        }
+    }
+    auto parsedAddresses = std::make_unique<u32[]>(array.size());
+    u32 i = 0;
+    for (JsonVariantConst element : array)
+    {
+        const auto text = element.as<JsonString>();
+        tryParseHexString(text.c_str(), text.size(), parsedAddresses[i++]);
+    }
+    addresses = std::move(parsedAddresses);
+    count = i;
     return true;
 }
 
-static bool tryParseSelfModifyingPatchAddresses(const JsonArrayConst& selfModifyingPatchAddresses, RunSettings& runSettings)
-{
-    if (selfModifyingPatchAddresses.isNull())
-        return false;
-
-    runSettings.selfModifyingPatchAddresses = std::make_unique<u32[]>(selfModifyingPatchAddresses.size());
-    int i = 0;
-    for (const char* addressString : selfModifyingPatchAddresses)
-    {
-        runSettings.selfModifyingPatchAddresses[i++] = parseHexString(addressString);
-    }
-
-    runSettings.selfModifyingPatchAddressCount = i;
-    return true;
-}
-
-static void readRunSettings(const JsonObjectConst& json, RunSettings& runSettings)
+JSON_SETTINGS_EWRAM static void readRunSettings(const JsonObjectConst& json, RunSettings& runSettings)
 {
     if (json.isNull())
         return;
-    tryParseJitPatchAddresses(json[KEY_RUN_SETTINGS_JIT_PATCH_ADDRESSES], runSettings);
+    if (json.containsKey(KEY_RUN_SETTINGS_JIT_PATCH_ADDRESSES))
+        tryParsePatchAddresses(json[KEY_RUN_SETTINGS_JIT_PATCH_ADDRESSES],
+            runSettings.jitPatchAddresses, runSettings.jitPatchAddressCount, KEY_RUN_SETTINGS_JIT_PATCH_ADDRESSES);
     readBoolSetting(json[KEY_RUN_SETTINGS_ENABLE_JIT], runSettings.enableJit);
     readBoolSetting(json[KEY_RUN_SETTINGS_ENABLE_ROM_ICACHE], runSettings.enableRomInstructionCache);
     readBoolSetting(json[KEY_RUN_SETTINGS_ENABLE_WRAM_ICACHE], runSettings.enableWramInstructionCache);
     readBoolSetting(json[KEY_RUN_SETTINGS_ENABLE_IWRAM_DCACHE], runSettings.enableIWramDataCache);
     readBoolSetting(json[KEY_RUN_SETTINGS_ENABLE_EWRAM_DCACHE], runSettings.enableEWramDataCache);
     readBoolSetting(json[KEY_RUN_SETTINGS_ARM9_CLOCK_SPEED], runSettings.forceDSModeArm9ClockSpeed);
-    tryParseSelfModifyingPatchAddresses(json[KEY_RUN_SETTINGS_SELF_MODIFYING_PATCH_ADDRESSES], runSettings);
+    if (json.containsKey(KEY_RUN_SETTINGS_SELF_MODIFYING_PATCH_ADDRESSES))
+        tryParsePatchAddresses(json[KEY_RUN_SETTINGS_SELF_MODIFYING_PATCH_ADDRESSES],
+            runSettings.selfModifyingPatchAddresses, runSettings.selfModifyingPatchAddressCount,
+            KEY_RUN_SETTINGS_SELF_MODIFYING_PATCH_ADDRESSES);
     readBoolSetting(json[KEY_RUN_SETTINGS_SKIP_BIOS_INTRO], runSettings.skipBiosIntro);
 }
 
-static void readGameSettings(const JsonObjectConst& json, GameSettings& gameSettings)
+JSON_SETTINGS_EWRAM static void readGameSettings(const JsonObjectConst& json, GameSettings& gameSettings)
 {
     if (json.isNull())
         return;
@@ -253,14 +238,14 @@ static void readGameSettings(const JsonObjectConst& json, GameSettings& gameSett
     tryParseGbaSaveType(json[KEY_GAME_SETTINGS_SAVE_TYPE], gameSettings.saveType);
 }
 
-static void readJson(const JsonDocument& json, AppSettings& appSettings)
+JSON_SETTINGS_EWRAM static void readJson(const JsonDocument& json, AppSettings& appSettings)
 {
     readDisplaySettings(json[KEY_DISPLAY_SETTINGS], appSettings.displaySettings);
     readRunSettings(json[KEY_RUN_SETTINGS], appSettings.runSettings);
     readGameSettings(json[KEY_GAME_SETTINGS], appSettings.gameSettings);
 }
 
-bool JsonAppSettingsSerializer::TryDeserialize(const TCHAR* filePath, AppSettings& appSettings)
+JSON_SETTINGS_EWRAM bool JsonAppSettingsSerializer::TryDeserialize(const TCHAR* filePath, AppSettings& appSettings)
 {
     if (_settingsFile.Open(filePath, FA_READ | FA_OPEN_EXISTING) != FR_OK)
         return false;

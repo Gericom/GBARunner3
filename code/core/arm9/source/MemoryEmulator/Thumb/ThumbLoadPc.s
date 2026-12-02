@@ -18,13 +18,8 @@
         bic r10, r10, #3
         add r8, r10, r8, lsl #2
 
-        bl memu_load32Rom
-
-        @ mov r9, r8, lsr #23
-        @ ldrh r10, [r9, #memu_load32Table]
-        @ cmp r8, #0x10000000
-        @     ldrhs r10,= memu_load32Undefined
-        @ blx r10
+        // Route the effective address through the same region table as LDR.
+        bl memu_load32
 
         mov r\rd, r9
         memu_thumbReturn

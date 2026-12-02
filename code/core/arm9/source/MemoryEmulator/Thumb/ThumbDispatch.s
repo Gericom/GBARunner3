@@ -14,6 +14,8 @@ arm_func memu_thumbDispatch
     str r0, DTCM(memu_thumb_r0)
 
 #ifdef GBAR3_HICODE_CACHE_MAPPING
+    // Literal loads may also fault in relocated code near the ROM boundary.
+    str lr, DTCM(memu_inst_addr)
     subs r0, lr, #0x08000000
         bhs readInstructionFromCache
 #endif
@@ -34,7 +36,6 @@ thumbDispatchContinue:
 #ifdef GBAR3_HICODE_CACHE_MAPPING
 
 readInstructionFromCache:
-    str lr, DTCM(memu_inst_addr)
     sub r0, r0, #8
     mcr p15, 3, r0, c15, c0, 0 // set index
     mrc p15, 3, r0, c15, c3, 0 // read data

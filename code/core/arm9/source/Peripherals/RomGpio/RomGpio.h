@@ -1,5 +1,7 @@
 #pragma once
 
+#include "RtcPersistence.h"
+
 #define RIO_GBA_ADDRESS             0x080000C4
 
 #define RIO_PIN_MASK                0xF
@@ -19,8 +21,17 @@ class RomGpio
 {
 public:
     void Initialize(rio_registers_t* romGpioRegisters);
+    RtcPersistence::LoadStatus LoadRtcState(
+        const char* legacyStatePath,
+        const char* legacyTempPath,
+        const char* legacyBackupPath,
+        const char* modernStatePath,
+        const char* modernTempPath,
+        const char* modernBackupPath,
+        const RtcPersistence::Identity& identity);
     void Reset();
     void UpdateRomRegisters();
+    bool FlushRtcStateIfDirty();
 
     void WriteDataRegister(u16 value)
     {
@@ -86,3 +97,4 @@ private:
 };
 
 extern RomGpio gRomGpio;
+extern volatile u8 gRomGpioRtcStateDirty;
