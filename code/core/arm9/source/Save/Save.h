@@ -15,16 +15,24 @@ extern gba_save_shared_t gGbaSaveShared;
 extern u32 emu_vblankIrqSkipSaveCheckInstruction;
 
 bool sav_tryPatchFunction(const u32* signature, u32 saveSwiNumber, void* patchFunction);
-void sav_initializeSave(const SaveTypeInfo* saveTypeInfo, const char* savePath);
+bool sav_initializeSave(const SaveTypeInfo* saveTypeInfo, const char* savePath);
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+u8 sav_flashReadByte(u32 offset);
+void sav_flashProgramByte(u32 offset, u8 value);
+void sav_flashEraseSectors(u32 first, u32 count);
+
 u8 sav_readSaveByteFromFile(u32 offset);
 void sav_writeSaveByteToFile(u32 offset, u8 data);
 void sav_flushSaveFile(void);
 void sav_writeSaveToFile(void);
+void sav_writePendingFiles(void);
+
+void sav_initializeFileWriteScheduler(void);
+void sav_requestFileWrite(void);
 
 #ifdef __cplusplus
 }

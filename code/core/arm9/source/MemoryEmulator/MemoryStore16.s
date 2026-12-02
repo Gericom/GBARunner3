@@ -130,7 +130,16 @@ arm_func memu_store16Oam
     bx lr
 
 arm_func memu_store16Rom
-    bx lr
+    bic r10, r8, #0xFE000000
+    sub r10, r10, #0xC4
+    cmp r10, #(0xC4 - 0xC8)
+        bxhi lr // not rom gpio
+
+    push {r0-r3,lr}
+    mov r0, r10 // offset
+    mov r1, r9 // value
+    bl rio_write
+    pop {r0-r3,pc}
 
 arm_func memu_store16Sram
     tst r8, #1
@@ -142,12 +151,5 @@ arm_func memu_store16Sram
     orr r9, r9, r9, lsl #8
     cmp r9, r11
         bxeq lr
-    ldr r12,= gGbaSaveShared
     strh r9, [r10]
-    mov r11, #1 // GBA_SAVE_STATE_DIRTY
-    strb r11, [r12]
-    mov r11, #0
-    ldr r12,= emu_vblankIrqSkipSaveCheckInstruction
-    mcr p15, 0, r11, c7, c10, 4 // drain write buffer
-    str r11, [r12] // nop, do not skip the save check when dirty
-    bx lr
+    b memu_markSramDirty

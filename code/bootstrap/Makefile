@@ -28,7 +28,7 @@ include $(DEVKITARM)/ds_rules
 #---------------------------------------------------------------------------------
 # main targets
 #---------------------------------------------------------------------------------
-all: checkcorearm9 checkarm7 checkarm9 $(TARGET).nds
+all: $(TARGET).nds
 
 #---------------------------------------------------------------------------------
 checkcorearm9:
@@ -40,11 +40,11 @@ checkarm7:
 	$(MAKE) -C ../core/arm7
 	
 #---------------------------------------------------------------------------------
-checkarm9:
+checkarm9: checkcorearm9
 	$(MAKE) -C arm9
 
 #---------------------------------------------------------------------------------
-$(TARGET).nds	: $(NITRO_FILES) ../core/arm7/$(TARGET).elf arm9/$(TARGET).elf
+$(TARGET).nds	: $(NITRO_FILES) ../core/arm7/$(TARGET).elf arm9/$(TARGET).elf $(GAME_ICON)
 	ndstool	-c $(TARGET).nds -7 ../core/arm7/$(TARGET).elf -9 arm9/$(TARGET).elf \
 	-b $(GAME_ICON) "$(GAME_TITLE);$(GAME_SUBTITLE1);$(GAME_SUBTITLE2)" \
 	$(_ADDFILES)
@@ -53,12 +53,12 @@ ifdef GBAR3_ISNITRO
 endif
 
 #---------------------------------------------------------------------------------
-../core/arm7/$(TARGET).elf:
-	$(MAKE) -C ../core/arm7
+../core/arm7/$(TARGET).elf: checkarm7
+	@test -f $@
 	
 #---------------------------------------------------------------------------------
-arm9/$(TARGET).elf:
-	$(MAKE) -C arm9
+arm9/$(TARGET).elf: checkarm9
+	@test -f $@
 
 #---------------------------------------------------------------------------------
 clean:

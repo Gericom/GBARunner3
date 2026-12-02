@@ -38,6 +38,13 @@ extern void memu_store8Undefined(void);
 extern void memu_store16Undefined(void);
 extern void memu_store32Undefined(void);
 
+extern void memu_load8FlashBus(void);
+extern void memu_load16FlashBus(void);
+extern void memu_load32FlashBus(void);
+extern void memu_store8FlashBus(void);
+extern void memu_store16FlashBus(void);
+extern void memu_store32FlashBus(void);
+
 extern void memu_load8Vram012(void);
 extern void memu_load16Vram012(void);
 extern void memu_load32Vram012(void);

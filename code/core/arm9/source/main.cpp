@@ -11,6 +11,7 @@
 #include <libtwl/gfx/gfxStatus.h>
 #include <libtwl/rtos/rtosIrq.h>
 #include <array>
+#include <memory>
 #include <string.h>
 #include "cp15.h"
 #include "Fat/ff.h"
@@ -23,6 +24,8 @@
 #include "Logger/NullLogger.h"
 #include "Save/SaveTagScanner.h"
 #include "Save/Save.h"
+#include "Save/FlashBus.h"
+#include "Save/SaveFault.h"
 #include "SdCache/SdCache.h"
 #include "JitPatcher/JitCommon.h"
 #include "JitPatcher/JitArm.h"
@@ -44,12 +47,18 @@
 #include "Emulator/BootAnimationSkip.h"
 #include "MemoryEmulator/Arm/ArmDispatchTable.h"
 #include "VirtualMachine/VMUndefinedArmTable.h"
+#include "MemoryEmulator/HiCodeCacheMapping.h"
+#include "VirtualMachine/VMNestedIrq.h"
 #include "arm9Clock.h"
+#include "Peripherals/RomGpio/RomGpio.h"
+#include "Peripherals/RomGpio/RtcFault.h"
 
 #define DEFAULT_ROM_FILE_PATH           "/rom.gba"
 #define BIOS_FILE_PATH                  "/_gba/bios.bin"
 #define SETTINGS_FILE_PATH              "/_gba/gbarunner3.json"
 #define GAME_SETTINGS_FILE_PATH_FORMAT  "/_gba/configs/%c%c%c%c%02X.json"
+
+#define BOOT_EWRAM [[gnu::section(".ewram"), gnu::noinline]]
 
 [[gnu::section(".ewram.bss")]]
 FATFS gFatFs;
@@ -77,7 +86,7 @@ static NullLogger sNullLogger;
 ILogger* gLogger;
 static SplashScreen* sSplashScreen;
 
-static void setupLogger()
+BOOT_EWRAM static void setupLogger()
 {
     if (Environment::IsIsNitroEmulator())
         gLogger = &sPlainLogger;
@@ -85,7 +94,7 @@ static void setupLogger()
         gLogger = &sNullLogger;
 }
 
-static bool mountDldi()
+BOOT_EWRAM static bool mountDldi()
 {
     FRESULT res = f_mount(&gFatFs, "fat:", 1);
     if (res != FR_OK)
@@ -97,7 +106,7 @@ static bool mountDldi()
     return true;
 }
 
-static bool mountDsiSd()
+BOOT_EWRAM static bool mountDsiSd()
 {
     FRESULT res = f_mount(&gFatFs, "sd:", 1);
     if (res != FR_OK)
@@ -109,7 +118,7 @@ static bool mountDsiSd()
     return true;
 }
 
-static bool mountAgbSemihosting()
+BOOT_EWRAM static bool mountAgbSemihosting()
 {
     FRESULT res = f_mount(&gFatFs, "pc:", 1);
     if (res != FR_OK)
@@ -121,7 +130,7 @@ static bool mountAgbSemihosting()
     return true;
 }
 
-static void loadGbaBios()
+BOOT_EWRAM static void loadGbaBios()
 {
     memset(&gFile, 0, sizeof(gFile));
     f_open(&gFile, BIOS_FILE_PATH, FA_OPEN_EXISTING | FA_READ);
@@ -144,7 +153,7 @@ static constexpr auto sBiosRelocations = std::to_array<u16>
     0x3998, 0x399C, 0x39C4, 0x39C8, 0x39CC
 });
 
-static void relocateGbaBios()
+BOOT_EWRAM static void relocateGbaBios()
 {
     const u32 base = (u32)gGbaBios;
     //swi table
@@ -157,7 +166,7 @@ static void relocateGbaBios()
         gGbaBios[address >> 2] += base;
 }
 
-static void applyBiosVmPatches()
+BOOT_EWRAM static void applyBiosVmPatches()
 {
     gGbaBios[0x0024 >> 2] = 0xE1E0009C; // mrs r12, spsr
     gGbaBios[0x0028 >> 2] = 0xE1A0009E; // mrs lr, cpsr
@@ -181,13 +190,13 @@ static void applyBiosVmPatches()
     gGbaBios[0x0388 >> 2] = 0xE189009C; // msr cpsr_cf, r12
 }
 
-static void applyBiosJitPatches()
+BOOT_EWRAM static void applyBiosJitPatches()
 {
     gGbaBios[0x00DC >> 2] = 0xE1B0009E; // bx lr (jump to rom)
     gGbaBios[0x0134 >> 2] = 0xEE800090; // ldr pc, [r0, #-4] (jump to irq handler)
 }
 
-static void loadGbaRom(const char* romPath)
+BOOT_EWRAM static void loadGbaRom(const char* romPath)
 {
     UINT br;
     memset(&gFile, 0, sizeof(gFile));
@@ -204,7 +213,7 @@ static void loadGbaRom(const char* romPath)
     }
 }
 
-static void disableSramReads(void)
+BOOT_EWRAM static void disableSramReads(void)
 {
     memu_setLoad8Handler(0xE, memu_load8Undefined);
     memu_setLoad8Handler(0xF, memu_load8Undefined);
@@ -214,7 +223,7 @@ static void disableSramReads(void)
     memu_setLoad32Handler(0xF, memu_load32Undefined);
 }
 
-static void disableSramWrites(void)
+BOOT_EWRAM static void disableSramWrites(void)
 {
     memu_setStore8Handler(0xE, memu_store8Undefined);
     memu_setStore8Handler(0xF, memu_store8Undefined);
@@ -224,7 +233,8 @@ static void disableSramWrites(void)
     memu_setStore32Handler(0xF, memu_store32Undefined);
 }
 
-static void handleSave(const char* savePath)
+// Returns whether the guest executes the original FLASH1M driver.
+BOOT_EWRAM static bool handleSave(const char* savePath)
 {
     const auto& gameSettings = gAppSettingsService.GetAppSettings().gameSettings;
     if (gameSettings.saveType == GbaSaveType::None)
@@ -232,12 +242,32 @@ static void handleSave(const char* savePath)
         gLogger->Log(LogLevel::Debug, "Save Type: None\n");
         disableSramReads();
         disableSramWrites();
-        return;
+        return false;
     }
 
     u32 tagRomAddress;
     const SaveTypeInfo* saveTypeInfo = SaveTagScanner().FindSaveTag(&gFile, &sdc_cache[0][0], tagRomAddress);
     
+    // FLASH1M tags identify capacity only. Let the original guest routines
+    // talk to the emulated cartridge without searching or modifying them.
+    if (saveTypeInfo && (saveTypeInfo->type == SAVE_TYPE_FLASH1M_V102 ||
+                         saveTypeInfo->type == SAVE_TYPE_FLASH1M_V103))
+    {
+        if (!sav_initializeSave(saveTypeInfo, savePath))
+            sav_persistenceFault();
+        flash_busReset();
+        for (u32 region = 0xE; region <= 0xF; ++region)
+        {
+            memu_setLoad8Handler(region, memu_load8FlashBus);
+            memu_setLoad16Handler(region, memu_load16FlashBus);
+            memu_setLoad32Handler(region, memu_load32FlashBus);
+            memu_setStore8Handler(region, memu_store8FlashBus);
+            memu_setStore16Handler(region, memu_store16FlashBus);
+            memu_setStore32Handler(region, memu_store32FlashBus);
+        }
+        return true;
+    }
+
     if (saveTypeInfo)
     {
         gLogger->Log(LogLevel::Debug, "%s\n", saveTypeInfo->tag);
@@ -260,7 +290,30 @@ static void handleSave(const char* savePath)
         }
     }
 
-    sav_initializeSave(saveTypeInfo, savePath);
+    if (!sav_initializeSave(saveTypeInfo, savePath))
+    {
+        sav_persistenceFault();
+    }
+    return false;
+}
+
+BOOT_EWRAM
+static std::unique_ptr<char[]> createSidecarPath(const char* romPath, const char* newExtension)
+{
+    const size_t romPathLength = strlen(romPath);
+    const size_t extensionLength = strlen(newExtension);
+    auto resultPath = std::make_unique<char[]>(romPathLength + extensionLength + 1);
+    memcpy(resultPath.get(), romPath, romPathLength + 1);
+
+    char* fileName = strrchr(resultPath.get(), '/');
+    fileName = fileName ? fileName + 1 : resultPath.get();
+    char* backslash = strrchr(fileName, '\\');
+    if (backslash)
+        fileName = backslash + 1;
+
+    char* extension = strrchr(fileName, '.');
+    strcpy(extension ? extension : resultPath.get() + romPathLength, newExtension);
+    return resultPath;
 }
 
 extern "C" void logAddress(u32 address)
@@ -268,7 +321,7 @@ extern "C" void logAddress(u32 address)
     gLogger->Log(LogLevel::Trace, "0x%X\n", address);
 }
 
-static bool shouldMountDsiSd(int argc, char* argv[])
+BOOT_EWRAM static bool shouldMountDsiSd(int argc, char* argv[])
 {
     if (!Environment::IsDsiMode())
         return false;
@@ -282,7 +335,7 @@ static bool shouldMountDsiSd(int argc, char* argv[])
     return true;
 }
 
-static void applyGameJitPatches()
+BOOT_EWRAM static void applyGameJitPatches()
 {
     gLogger->Log(LogLevel::Debug, "Applying game JIT patches...\n");
 
@@ -303,7 +356,7 @@ static void applyGameJitPatches()
     }
 }
 
-static void setupJit()
+BOOT_EWRAM static void setupJit()
 {
     jit_init();
 
@@ -329,10 +382,13 @@ static void setupJit()
     }
 }
 
-static void setupWramInstructionCache()
+static void setupWramInstructionCache(bool directFlash)
 {
     const auto& runSettings = gAppSettingsService.GetAppSettings().runSettings;
-    mpu_setRegionInstructionCacheEnable(MPU_REGION_GBA_IWRAM, runSettings.enableWramInstructionCache);
+    // Original flash drivers copy different Thumb loops to the same IWRAM
+    // stack address. The instruction fetch and the abort decoder must see
+    // the same halfword after the guest replaces a loop.
+    mpu_setRegionInstructionCacheEnable(MPU_REGION_GBA_IWRAM, runSettings.enableWramInstructionCache && !directFlash);
     mpu_setRegionInstructionCacheEnable(MPU_REGION_GBA_EWRAM, runSettings.enableWramInstructionCache);
 }
 
@@ -342,10 +398,10 @@ static void setupRomInstructionCache()
     mpu_setRegionInstructionCacheEnable(MPU_REGION_MAIN_MEMORY_GBA_ROM, runSettings.enableRomInstructionCache);
 }
 
-static void setupIWramDataCache()
+static void setupIWramDataCache(bool directFlash)
 {
     const auto& runSettings = gAppSettingsService.GetAppSettings().runSettings;
-    mpu_setRegionDataCacheEnable(MPU_REGION_GBA_IWRAM, runSettings.enableIWramDataCache);
+    mpu_setRegionDataCacheEnable(MPU_REGION_GBA_IWRAM, runSettings.enableIWramDataCache && !directFlash);
     mpu_setRegionDataBufferability(MPU_REGION_GBA_IWRAM, false);
 }
 
@@ -369,7 +425,7 @@ static void setupArm9Clock()
     }
 }
 
-static void loadGameSpecificSettings()
+BOOT_EWRAM static void loadGameSpecificSettings()
 {
     auto path = std::make_unique<char[]>(128);
     mini_snprintf(path.get(), 128, GAME_SETTINGS_FILE_PATH_FORMAT,
@@ -393,7 +449,7 @@ static void splashScreenIrqHandler()
     }
 }
 
-static void startSplashScreenAnimation()
+BOOT_EWRAM static void startSplashScreenAnimation()
 {
     REG_IME = 0;
     rtos_setIrqMask(0);
@@ -409,7 +465,7 @@ static void startSplashScreenAnimation()
     arm_enableIrqs();
 }
 
-static void waitSplashScreenAnimation()
+BOOT_EWRAM static void waitSplashScreenAnimation()
 {
     while (!sSplashScreen->IsFinished())
     {
@@ -417,7 +473,7 @@ static void waitSplashScreenAnimation()
     }
 }
 
-static void stopSplashScreenAnimation()
+BOOT_EWRAM static void stopSplashScreenAnimation()
 {
     arm_disableIrqs();
     REG_IME = 0;
@@ -429,6 +485,8 @@ static void stopSplashScreenAnimation()
     *(vu32*)0x0100001C = 0xEAFFFFFE; // b .
 }
 
+extern u32 hicodeUndefinedData[];
+
 extern "C" void gbaRunnerMain(int argc, char* argv[])
 {
     heap_init();
@@ -436,6 +494,8 @@ extern "C" void gbaRunnerMain(int argc, char* argv[])
     REG_DISPCNT = 0x10000;
     REG_DISPCNT_SUB = 0x10000;
     GFX_PLTT_BG_SUB[0] = 0;
+
+    vm_nestedIrqLevel = 1; // prevent enabling nested irqs during initialization
 
     sSplashScreen = new SplashScreen();
     sSplashScreen->Initialize();
@@ -483,16 +543,30 @@ extern "C" void gbaRunnerMain(int argc, char* argv[])
     applyBiosVmPatches();
     const char* romPath = argc > 1 ? argv[1] : DEFAULT_ROM_FILE_PATH;
     loadGbaRom(romPath);
-    char* romExtension = strrchr(romPath, '.');
-    if (romExtension)
+    auto savePath = createSidecarPath(romPath, ".sav");
+    auto rtcStatePath = createSidecarPath(romPath, ".g3rtc");
+    auto rtcTempPath = createSidecarPath(romPath, ".g3rtc.tmp");
+    auto rtcBackupPath = createSidecarPath(romPath, ".g3rtc.bak");
+    auto rtcV2StatePath = createSidecarPath(romPath, ".g3rtc2");
+    auto rtcV2TempPath = createSidecarPath(romPath, ".g3rtc2.tmp");
+    auto rtcV2BackupPath = createSidecarPath(romPath, ".g3rtc2.bak");
+    const RtcPersistence::Identity rtcIdentity
     {
-        romExtension[1] = 's';
-        romExtension[2] = 'a';
-        romExtension[3] = 'v';
-        romExtension[4] = '\0';
-    }
+        gRomHeader.gameCode,
+        static_cast<u32>(f_size(&gFile)),
+        RtcPersistence::CalculateFnv1a(&gRomHeader, sizeof(gRomHeader))
+    };
     loadGameSpecificSettings();
-    handleSave(romPath);
+    sav_initializeFileWriteScheduler();
+    // Block legacy/conflicting RTC state before save initialization can create
+    // or extend the game's .sav file, and before VM execution starts.
+    const auto rtcLoadStatus = gRomGpio.LoadRtcState(
+        rtcStatePath.get(), rtcTempPath.get(), rtcBackupPath.get(),
+        rtcV2StatePath.get(), rtcV2TempPath.get(), rtcV2BackupPath.get(), rtcIdentity);
+    if (rtcLoadStatus != RtcPersistence::LoadStatus::Ready &&
+        rtcLoadStatus != RtcPersistence::LoadStatus::FreshInitialized)
+        rtc_persistenceFault(rtcLoadStatus);
+    const bool directFlash = handleSave(savePath.get());
     SelfModifyingPatches().ApplyPatches(gAppSettingsService.GetAppSettings().runSettings);
 
     waitSplashScreenAnimation();
@@ -519,15 +593,18 @@ extern "C" void gbaRunnerMain(int argc, char* argv[])
     setupJit();
     dma_init();
     gbas_init();
+    gRomGpio.Initialize((rio_registers_t*)sdc_loadRomBlockForPatching(RIO_GBA_ADDRESS));
     dc_flushRange((void*)ROM_LINEAR_DS_ADDRESS, ROM_LINEAR_SIZE);
     dc_flushRange(gGbaBios, sizeof(gGbaBios));
     ic_invalidateAll();
-    setupWramInstructionCache();
+    setupWramInstructionCache(directFlash);
     setupRomInstructionCache();
-    setupIWramDataCache();
+    setupIWramDataCache(directFlash);
     setupEWramDataCache();
     setupArm9Clock();
 
+    hic_initialize();
+    vm_nestedIrqLevel = 0;  // restore nested irq level
     rtos_setIrqMask(RTOS_IRQ_VBLANK);
     rtos_ackIrqMask(~0u);
     REG_IME = 1;

@@ -7,11 +7,13 @@
 #include "cp15.h"
 #include "Cpsr.h"
 #include "SdCache.h"
+#include "JitPatcher/JitCommon.h"
 
 typedef struct
 {
     vu16 cacheBlock;
     vu32 romBlock;
+    FsWaitToken* token;
 } SdcFetch;
 
 static SdcFetch sCurrentFetch;
@@ -70,12 +72,40 @@ static bool isCurrentlyFetching(void)
     return sCurrentFetch.cacheBlock != SDC_BLOCK_INVALID;
 }
 
+static void publishCacheBlock(u32 romBlock, u32 cacheBlock)
+{
+    // Synthesized fills arrive here with IRQs enabled. Snapshot, retire and
+    // publish as one ownership transaction, just like completed disk reads.
+    const u32 irqs = arm_disableIrqs();
+    void* previous = sdc_romBlockToCacheBlock[romBlock];
+    if (previous && previous != &sdc_cache[cacheBlock][0])
+    {
+        // Applies to successful disk reads AND synthesized out-of-file data.
+#ifdef GBAR3_HICODE_CACHE_MAPPING
+        hic_unmapRomBlock();
+#endif
+        ic_invalidateAll();
+        sCacheBlockToRomBlock[((u32)previous - (u32)sdc_cache) / SDC_BLOCK_SIZE] = SDC_ROM_BLOCK_INVALID;
+    }
+    jit_resetDynamicRomBlock(&sdc_cache[cacheBlock][0]);
+    sCacheBlockToRomBlock[cacheBlock] = romBlock;
+    sdc_romBlockToCacheBlock[romBlock] = &sdc_cache[cacheBlock][0];
+    dc_drainWriteBuffer();
+    arm_restoreIrqs(irqs);
+}
+
 static void finishFetch()
 {
-    sCacheBlockToRomBlock[sCurrentFetch.cacheBlock] = sCurrentFetch.romBlock;
-    sdc_romBlockToCacheBlock[sCurrentFetch.romBlock] = &sdc_cache[sCurrentFetch.cacheBlock][0];
+    // A nested reader may retire this fetch on behalf of its suspended owner.
+    // Completion alone is not success: only this exact token may publish.
+    if (sCurrentFetch.token->transactionComplete &&
+        sCurrentFetch.token->result == FS_RESULT_SUCCESS)
+    {
+        publishCacheBlock(sCurrentFetch.romBlock, sCurrentFetch.cacheBlock);
+    }
     sCurrentFetch.romBlock = SDC_ROM_BLOCK_INVALID;
     sCurrentFetch.cacheBlock = SDC_BLOCK_INVALID;
+    sCurrentFetch.token = NULL;
     dc_drainWriteBuffer();
 }
 
@@ -126,9 +156,7 @@ static void fillOutOfBoundsCacheBlock(u32 romBlock, u32 cacheBlock)
         }
     }
 
-    sCacheBlockToRomBlock[cacheBlock] = romBlock;
-    sdc_romBlockToCacheBlock[romBlock] = &sdc_cache[cacheBlock][0];
-    dc_drainWriteBuffer();
+    publishCacheBlock(romBlock, cacheBlock);
 }
 
 /// @brief Loads a rom block to the given buffer.
@@ -145,7 +173,8 @@ static void* loadRomBlock(u32 romBlock, u32 cacheBlock)
     }
 
     void* currentCacheBlock = sdc_romBlockToCacheBlock[romBlock];
-    if (currentCacheBlock)
+    if (currentCacheBlock && (cacheBlock == SDC_BLOCK_INVALID ||
+        currentCacheBlock == &sdc_cache[cacheBlock][0]))
     {
         arm_restoreIrqs(irqs);
         return currentCacheBlock;
@@ -177,9 +206,15 @@ static void* loadRomBlock(u32 romBlock, u32 cacheBlock)
     u32 oldRomBlock = sCacheBlockToRomBlock[cacheBlock];
     if (oldRomBlock != SDC_ROM_BLOCK_INVALID)
     {
+#ifdef GBAR3_HICODE_CACHE_MAPPING
+        // Retire executable aliases before ARM7 can overwrite their backing.
+        hic_unmapRomBlock();
+#endif
+        ic_invalidateAll();
         sdc_romBlockToCacheBlock[oldRomBlock] = NULL;
         sCacheBlockToRomBlock[cacheBlock] = SDC_ROM_BLOCK_INVALID;
     }
+    jit_resetDynamicRomBlock(&sdc_cache[cacheBlock][0]);
 
     FsWaitToken waitToken;
     if (sector != 0)
@@ -190,6 +225,7 @@ static void* loadRomBlock(u32 romBlock, u32 cacheBlock)
             SDC_BLOCK_SIZE / 512, &waitToken);
         sCurrentFetch.romBlock = romBlock;
         sCurrentFetch.cacheBlock = cacheBlock;
+        sCurrentFetch.token = &waitToken;
     }
 
     bool decreaseTabuLevel = false;
@@ -219,12 +255,14 @@ static void* loadRomBlock(u32 romBlock, u32 cacheBlock)
         sTabuLevel--;
     }
 
+    if (sector != 0 && waitToken.result != FS_RESULT_SUCCESS)
+        return NULL;
     return &sdc_cache[cacheBlock][0];
 }
 
 extern void logAddress(u32 address);
 
-const void* sdc_loadRomBlockDirect(u32 romAddress)
+const void* sdc_tryLoadRomBlock(u32 romAddress)
 {
     vm_enableNestedIrqs();
     // logAddress(romAddress);
@@ -234,6 +272,14 @@ const void* sdc_loadRomBlockDirect(u32 romAddress)
     return cacheBlock;
 }
 
+const void* sdc_loadRomBlockDirect(u32 romAddress)
+{
+    const void* data = sdc_tryLoadRomBlock(romAddress);
+    if (!data)
+        sdc_storageFault(romAddress);
+    return data;
+}
+
 void* sdc_loadRomBlockForPatching(u32 romAddress)
 {
     u32 romBlock = ((romAddress << 7) >> 7) / SDC_BLOCK_SIZE;
@@ -241,14 +287,14 @@ void* sdc_loadRomBlockForPatching(u32 romAddress)
     // if not loaded at all yet, or not permanent
     if (!data || (u32)data < (u32)&sdc_cache[sBlockCount][0])
     {
-        if (data)
-        {
-            // if already loaded, but not permanent, invalidate block
-            sdc_romBlockToCacheBlock[romBlock] = NULL;
-            sCacheBlockToRomBlock[((u32)data - (u32)&sdc_cache[0][0]) / SDC_BLOCK_SIZE] = SDC_ROM_BLOCK_INVALID;
-        }
-
+        if (sBlockCount == 0)
+            sdc_storageFault(romAddress);
         data = loadRomBlock(romBlock, --sBlockCount);
+        if (!data)
+        {
+            ++sBlockCount;
+            sdc_storageFault(romAddress);
+        }
     }
     return (void*)((u32)data + (romAddress & SDC_BLOCK_MASK));
 }
@@ -268,6 +314,7 @@ void sdc_init(void)
 
     sCurrentFetch.cacheBlock = SDC_BLOCK_INVALID;
     sCurrentFetch.romBlock = SDC_ROM_BLOCK_INVALID;
+    sCurrentFetch.token = NULL;
     gSdCacheIrqForbiddenRomBlockReplacementRange = 0;
     sTabuLevel = 0;
     sTabuBlocks[0] = SDC_BLOCK_INVALID;

@@ -304,7 +304,7 @@ bool flash_patch512V130(const SaveTypeInfo* saveTypeInfo, FIL* romFile, u32 tagR
     return false;
 }
 
-bool flash_patch1MV102(const SaveTypeInfo* saveTypeInfo, FIL* romFile, u32 tagRomAddress, u8* tempBuffer)
+[[gnu::section(".ewram"), gnu::noinline]] bool flash_patch1MV102(const SaveTypeInfo* saveTypeInfo, FIL* romFile, u32 tagRomAddress, u8* tempBuffer)
 {
     if (f_lseek(romFile, tagRomAddress + ((saveTypeInfo->tagLength + 3) & ~3)) != FR_OK)
     {
@@ -340,8 +340,97 @@ bool flash_patch1MV102(const SaveTypeInfo* saveTypeInfo, FIL* romFile, u32 tagRo
     return false;
 }
 
-bool flash_patch1MV103(const SaveTypeInfo* saveTypeInfo, FIL* romFile, u32 tagRomAddress, u8* tempBuffer)
+static u16 flashChipId()
 {
+    return (DEVICE_ID_MACRONIX_1M << 8) | MAKER_ID_MACRONIX;
+}
+
+static u16 eraseFlashChip1M()
+{
+    for (u32 offset = 0; offset < 128 * 1024; ++offset)
+        sav_writeSaveByteToFileFromUserMode(offset, 0xFF);
+    sav_flushSaveFileFromUserMode();
+    return 0;
+}
+
+static u16 programByteV103(u16 sector, u32 offset, u8 data)
+{
+    if (offset >= 0x1000)
+        return 0x8000;
+    return programFlashByte1M(sector & 31, offset, data);
+}
+
+static u16 programSectorV103(u16 sector, const u8* data)
+{
+    if (sector >= 32)
+        return 0x80FF;
+    return programFlashSector(sector, data);
+}
+
+static u16 eraseSectorV103(u16 sector)
+{
+    if (sector >= 32)
+        return 0x80FF;
+    return eraseFlashSector(sector);
+}
+
+// Recompiled V103 libraries select the operation table themselves. Replace
+// the chip ID query and the I/O operations together, keeping that selection.
+[[gnu::section(".ewram"), gnu::noinline]] static bool patchRecompiledFlash1M()
+{
+    static const struct {
+        u32 signature[4];
+        void* handler;
+    } operations[] = {
+        {{0xB091B530u, 0x2201466Bu, 0x4B291D5Cu, 0x601C4929u}, (void*)flashChipId},
+        {{0x2503B5F0u, 0x4C2446C6u, 0x001A4694u, 0x432B8823u}, (void*)readFlash},
+        {{0x2503B5F0u, 0x88224C21u, 0x432A0003u, 0x8022B0C0u}, (void*)verifyFlashSector},
+        {{0x4C23B5F0u, 0x46AC6825u, 0x00034666u, 0x68362580u}, (void*)verifyFlash},
+        {{0x46C6B5F0u, 0x04004E1Fu, 0xB5000C03u, 0x68334698u}, (void*)programByteV103},
+        {{0x4657B5F0u, 0x4645464Eu, 0xB5E046DEu, 0x68234C2Fu}, (void*)programSectorV103},
+        {{0xB5302103u, 0x258020AAu, 0x4C134B12u, 0x8822681Bu}, (void*)eraseFlashChip1M},
+        {{0x464FB5F0u, 0x464646D6u, 0x4F29B5C0u, 0x895B683Bu}, (void*)eraseSectorV103},
+    };
+    constexpr u32 count = sizeof(operations) / sizeof(operations[0]);
+    // A second V103 build changes the literal-pool distances in chip ID and
+    // program-sector, and schedules the verify-sector prologue differently.
+    static const u32 alternateId[4] = {0xB091B530u, 0x2201466Bu, 0x4B281D5Cu, 0x601C4928u};
+    static const u32 alternateVerifySector[4] = {0x2503B5F0u, 0x88224C21u, 0x432A0003u, 0x24808022u};
+    static const u32 alternateProgramSector[4] = {0x4657B5F0u, 0x4645464Eu, 0xB5E046DEu, 0x68234C2Eu};
+    static const u32* const alternate[count] = {
+        alternateId, operations[1].signature, alternateVerifySector, operations[3].signature,
+        operations[4].signature, alternateProgramSector, operations[6].signature, operations[7].signature,
+    };
+    u16* sites[count];
+    for (u32 variant = 0; variant < 2; ++variant)
+    {
+        u32 found = 0;
+        for (; found < count; ++found)
+        {
+            const u32* signature = variant ? alternate[found] : operations[found].signature;
+            sites[found] = (u16*)mem_fastSearch16((const u32*)ROM_LINEAR_DS_ADDRESS,
+                ROM_LINEAR_SIZE, signature);
+            if (!sites[found])
+                break;
+        }
+        if (found == count)
+        {
+            for (u32 i = 0; i < count; ++i)
+            {
+                sav_swiTable[i] = operations[i].handler;
+                *sites[i] = SAVE_THUMB_SWI(i);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+[[gnu::section(".ewram"), gnu::noinline]] bool flash_patch1MV103(const SaveTypeInfo* saveTypeInfo, FIL* romFile, u32 tagRomAddress, u8* tempBuffer)
+{
+    if (patchRecompiledFlash1M())
+        return true;
+
     if (f_lseek(romFile, tagRomAddress + ((saveTypeInfo->tagLength + 3) & ~3)) != FR_OK)
     {
         return false;
